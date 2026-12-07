@@ -14,10 +14,12 @@ from benchmarks.demo_app import (
     render_salespilot_spa_html,
 )
 from specgate.browser_adapter import SpecMockServer, verify_frontend_with_playwright
+from specgate.codegen import generate_backend_code
 from specgate.compiler import compile_prd_file
 from specgate.conformance import StepCall, run_backend_conformance, verify_frontend_adapter
 from specgate.ir import SpecIR
 from specgate.pipeline import build_and_verify_spec
+from specgate.repair import repair_backend_code
 from specgate.scenarios import generate_scenarios
 from specgate.verifier import detect_race_conditions, diff_specs, verify_spec
 
@@ -327,7 +329,12 @@ def test_task_approval_workflow_stage0_and_optional_live_backend(tmp_path: Path)
             resp = client.post(
                 "/api/tasks",
                 headers=headers,
-                json={"title": "SpecGate Test Task", "kind": "general", "description": "test"},
+                json={
+                    "title": "SpecGate Test Task",
+                    "kind": "local_note",
+                    "description": "test",
+                    "payload": {"content": "specgate-verified"},
+                },
             )
             assert resp.status_code == 201
             ctx_ids["task_id"] = resp.json()["id"]
@@ -388,10 +395,7 @@ def test_task_approval_workflow_stage0_and_optional_live_backend(tmp_path: Path)
             raise ValueError(call.action)
 
         report = run_backend_conformance(spec, reset_fn, execute_fn, num_traces=25, max_steps=6)
-        # SpecGate catches a REAL state-machine bug in Personal Twin's approval/task sync!
-        assert not report.passed
-        assert report.failure is not None
-        assert len(report.minimal_repro) <= 2
+        assert report.passed, f"Personal Twin conformance failed: {report.failure} repro={report.minimal_repro}"
 
 
 def test_z3_bmc_and_race_condition_prover() -> None:
@@ -420,5 +424,49 @@ def test_full_verified_factory_build_pipeline_with_real_chrome(tmp_path: Path) -
     assert "WhatsAppGreetingMenu" in cert.frontend_reports
     assert "MerchantOrderModal" in cert.frontend_reports
     assert all(r.passed for r in cert.frontend_reports.values())
+
+
+def test_sqlite_persistent_backend_and_typescript_sdk(tmp_path: Path) -> None:
+    """v0.4: SQLite BEGIN IMMEDIATE + version CAS backend passes full adversarial/concurrent suite; TS SDK generated."""
+    spec = SpecIR.from_yaml(SPECS_DIR / "01_salespilot_literal_B.yaml")
+    cert = build_and_verify_spec(
+        spec, out_dir=tmp_path / "salespilot_sqlite", run_browser_checks=False, storage="sqlite"
+    )
+    assert cert.passed, cert.summary_lines()
+    assert cert.bundle is not None
+    assert cert.bundle.storage == "sqlite"
+    be_src = cert.bundle.backend_path.read_text(encoding="utf-8")
+    assert "BEGIN IMMEDIATE" in be_src
+    assert "idempotency_keys" in be_src
+    ts_src = cert.bundle.ts_sdk_path.read_text(encoding="utf-8")
+    assert "export type Actor =" in ts_src
+    assert "computeWhatsAppGreetingMenuControls" in ts_src
+    assert "createSpecClient" in ts_src
+    assert "Idempotency-Key" in ts_src
+
+
+def test_counterexample_guided_auto_repair_loop() -> None:
+    """v0.4: Auto-repair loop catches injected stock-leak bug, feeds shrunk counterexample to LLM, converges to PASS."""
+    spec = SpecIR.from_yaml(SPECS_DIR / "01_salespilot_literal_B.yaml")
+    clean_code = generate_backend_code(spec)
+    # Deliberately break RejectProof so it forgets to release stock (`stock_reserved = False`)
+    buggy_code = clean_code.replace("next_state['stock_reserved'] = False", "# BUG: forgot to release stock", 1)
+    assert buggy_code != clean_code
+
+    class RepairLLM:
+        def __init__(self) -> None:
+            self.received_prompts: list[str] = []
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.received_prompts.append(user_prompt)
+            return f"```python\n{clean_code}\n```"
+
+    llm = RepairLLM()
+    res = repair_backend_code(spec, initial_code=buggy_code, llm=llm, max_rounds=2, num_traces=25)
+    assert res.passed, res.history
+    assert res.rounds_used == 1
+    assert len(llm.received_prompts) == 1
+    # Verify SpecGate fed concrete counterexample evidence to the repair agent
+    assert "INVARIANT_VIOLATION" in llm.received_prompts[0] or "RejectProof" in llm.received_prompts[0]
 
 

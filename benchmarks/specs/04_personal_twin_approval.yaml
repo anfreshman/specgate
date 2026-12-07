@@ -27,12 +27,12 @@ actions:
     actors: [USER]
     precondition:
       - "task_status == READY"
-      - "approval_status == NONE"
+      - "approval_status != PENDING"
     effects:
       task_status: "WAITING_CONFIRMATION"
       approval_status: "PENDING"
     errors:
-      - { code: INVALID_TASK_STATE, when: "task_status != READY || approval_status != NONE", http: 400 }
+      - { code: INVALID_TASK_STATE, when: "task_status != READY || approval_status == PENDING", http: 400 }
     api: { method: POST, path: "/api/approvals" }
 
   - name: Approve

@@ -69,10 +69,18 @@ export SPECGATE_MODEL=gpt-4o-mini
 uv run specgate compile benchmarks/prds/03_payment_system_upgrade.md --out-dir out/
 ```
 
-### Build & Certify Full-Stack Code from SpecIR
+### Build & Certify Full-Stack Code from SpecIR (SQLite + TypeScript SDK + Real Chrome)
 
 ```bash
-uv run specgate build benchmarks/specs/01_salespilot_literal_B.yaml --out-dir dist/salespilot
+uv run specgate build benchmarks/specs/01_salespilot_literal_B.yaml \
+  --out-dir dist/salespilot \
+  --storage sqlite
+```
+
+### Counterexample-Guided Auto-Repair on Custom Backends
+
+```bash
+uv run specgate repair benchmarks/specs/01_salespilot_literal_B.yaml path/to/backend.py
 ```
 
 ### Verify an External Live Frontend URL in Real Chrome

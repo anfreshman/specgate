@@ -231,7 +231,8 @@ class BuildCertificate:
             *self.stage0.summary_lines(),
         ]
         if self.bundle:
-            lines.append(f"[CodeGen] Generated backend: {self.bundle.backend_path}")
+            lines.append(f"[CodeGen] Generated backend ({self.bundle.storage}): {self.bundle.backend_path}")
+            lines.append(f"[CodeGen] Generated TypeScript SDK: {self.bundle.ts_sdk_path}")
             for vname, vpath in self.bundle.frontend_paths.items():
                 lines.append(f"[CodeGen] Generated frontend ({vname}): {vpath}")
         if self.backend_report:
@@ -257,6 +258,7 @@ def build_and_verify_spec(
     out_dir: str | Path,
     run_browser_checks: bool = True,
     num_traces: int = 40,
+    storage: str = "memory",
 ) -> BuildCertificate:
     """Run full verified synthesis pipeline: Stage 0 Z3 -> CodeGen -> Stage 1+ BE -> Stage 2 Chrome FE."""
     stage0 = verify_spec(spec)
@@ -265,7 +267,7 @@ def build_and_verify_spec(
             spec_name=spec.name, stage0=stage0, bundle=None, backend_report=None
         )
 
-    bundle = generate_fullstack_bundle(spec, out_dir)
+    bundle = generate_fullstack_bundle(spec, out_dir, storage=storage)
     app = _load_generated_app(bundle.backend_path)
     be_report = run_adversarial_backend_suite(
         spec, app, races=stage0.race_conditions, num_traces=num_traces

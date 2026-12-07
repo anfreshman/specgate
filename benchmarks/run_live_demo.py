@@ -97,7 +97,12 @@ def demo_external_approval_backend() -> None:
                 r = client.post(
                     "/api/tasks",
                     headers=headers,
-                    json={"title": "Demo Task", "kind": "general", "description": "demo"},
+                    json={
+                        "title": "Demo Task",
+                        "kind": "local_note",
+                        "description": "demo",
+                        "payload": {"content": "verified artifact"},
+                    },
                 )
                 ctx["task_id"] = r.json()["id"]
                 ctx["approval_id"] = None
