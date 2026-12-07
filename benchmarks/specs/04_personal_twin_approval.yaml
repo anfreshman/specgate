@@ -1,0 +1,79 @@
+# Spec IR for a Task & Human-in-the-Loop Approval workflow
+name: task_approval_workflow
+source_prd: benchmarks/specs/04_personal_twin_approval.yaml
+
+actors: [USER]
+
+state:
+  task_status:
+    type: enum
+    values: [READY, WAITING_CONFIRMATION, DONE, CANCELLED]
+    initial: READY
+  approval_status:
+    type: enum
+    values: [NONE, PENDING, APPROVED, REJECTED]
+    initial: NONE
+
+invariants:
+  # An open approval must correspond to a task waiting for confirmation (no orphaned pending approvals!)
+  - "approval_status == PENDING => task_status == WAITING_CONFIRMATION"
+  # A task waiting for confirmation must have a pending approval
+  - "task_status == WAITING_CONFIRMATION => approval_status == PENDING"
+  # Rejected approval always cancels its linked task
+  - "approval_status == REJECTED => task_status == CANCELLED"
+
+actions:
+  - name: CreateApproval
+    actors: [USER]
+    precondition:
+      - "task_status == READY"
+      - "approval_status == NONE"
+    effects:
+      task_status: "WAITING_CONFIRMATION"
+      approval_status: "PENDING"
+    errors:
+      - { code: INVALID_TASK_STATE, when: "task_status != READY || approval_status != NONE", http: 400 }
+    api: { method: POST, path: "/api/approvals" }
+
+  - name: Approve
+    actors: [USER]
+    precondition:
+      - "approval_status == PENDING"
+    effects:
+      approval_status: "APPROVED"
+      task_status: "READY"
+    errors:
+      - { code: NOT_PENDING, when: "approval_status != PENDING", http: 400 }
+    api: { method: POST, path: "/api/approvals/{id}/approve" }
+
+  - name: Reject
+    actors: [USER]
+    precondition:
+      - "approval_status == PENDING"
+    effects:
+      approval_status: "REJECTED"
+      task_status: "CANCELLED"
+    errors:
+      - { code: NOT_PENDING, when: "approval_status != PENDING", http: 400 }
+    api: { method: POST, path: "/api/approvals/{id}/reject" }
+
+  - name: CancelTask
+    actors: [USER]
+    precondition:
+      - "task_status in [READY, WAITING_CONFIRMATION]"
+    effects:
+      task_status: "CANCELLED"
+      approval_status: "if approval_status == PENDING then REJECTED else approval_status"
+    errors:
+      - { code: CANNOT_CANCEL, when: "task_status not in [READY, WAITING_CONFIRMATION]", http: 400 }
+    api: { method: POST, path: "/api/tasks/{id}/cancel" }
+
+  - name: ExecuteTask
+    actors: [USER]
+    precondition:
+      - "task_status == READY"
+    effects:
+      task_status: "DONE"
+    errors:
+      - { code: NOT_READY, when: "task_status != READY", http: 400 }
+    api: { method: POST, path: "/api/tasks/{id}/run" }

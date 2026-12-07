@@ -1,0 +1,99 @@
+# Formalized directly from real PRD:
+# https://github.com/tundraray/quantum-deal/blob/main/docs/prd/subscription-renewal-prd.md
+# Models the Payment State Machine (lines 273-292), pre-checkout (line 199, 425),
+# extension failure (line 283), and partial refund (line 285, 337).
+name: quantum_deal_subscription_renewal_A
+source_prd: benchmarks/prds/01_subscription_renewal.md
+
+actors: [USER, TELEGRAM_WEBHOOK, ADMIN, CRON]
+
+state:
+  tx_state:
+    type: enum
+    values: [PENDING, PAID, COMPLETED, FAILED, EXPIRED, CANCELLED, REFUNDED]
+    initial: PENDING
+  amount_stars:
+    type: int
+    min: 1
+    max: 10000
+    initial: 100
+  charged_stars:
+    type: int
+    min: 0
+    max: 10000
+    initial: 0
+  refund_amount:
+    type: int
+    min: 0
+    max: 10000
+    initial: 0
+  sub_extended:
+    type: bool
+    initial: false
+  invoice_age_hours:
+    type: int
+    min: 0
+    max: 72
+    initial: 1
+
+invariants:
+  # Refund can never exceed charged amount
+  - "refund_amount <= charged_stars"
+  # Financial conservation on terminal states:
+  # If customer was charged (charged_stars > 0) and transaction reached a terminal failure,
+  # customer must either have received the subscription extension OR a full refund!
+  - "(tx_state == FAILED && charged_stars > 0) => (sub_extended || refund_amount == charged_stars)"
+
+actions:
+  - name: PreCheckoutAndPay
+    actors: [TELEGRAM_WEBHOOK]
+    inputs:
+      paid_stars: { type: int, min: 1, max: 10000 }
+    # Engineer A (literal line 199: "Only PENDING transactions can be paid"):
+    # Checks tx_state == PENDING and amount matches, forgets invoice_age_hours <= 24!
+    precondition:
+      - "tx_state == PENDING"
+      - "input.paid_stars == amount_stars"
+    effects:
+      tx_state: "PAID"
+      charged_stars: "input.paid_stars"
+    errors:
+      - { code: INVALID_STATE, when: "tx_state != PENDING", http: 409 }
+      - { code: AMOUNT_MISMATCH, when: "input.paid_stars != amount_stars", http: 400 }
+
+  - name: CompleteExtension
+    actors: [TELEGRAM_WEBHOOK]
+    precondition:
+      - "tx_state == PAID"
+    effects:
+      tx_state: "COMPLETED"
+      sub_extended: "true"
+    errors:
+      - { code: INVALID_STATE, when: "tx_state != PAID", http: 409 }
+
+  - name: FailExtension
+    actors: [TELEGRAM_WEBHOOK]
+    # Literal PRD line 283: PAID --> FAILED: Extension failed, and line 287: FAILED --> [*] (terminal!)
+    # BUG: Customer already paid Telegram Stars, extension failed, no refund and no retry!
+    precondition:
+      - "tx_state == PAID"
+    effects:
+      tx_state: "FAILED"
+    errors:
+      - { code: INVALID_STATE, when: "tx_state != PAID", http: 409 }
+
+  - name: AdminRefund
+    actors: [ADMIN]
+    inputs:
+      amount: { type: int, min: 0, max: 20000 }
+    # Literal PRD line 285 + 337: COMPLETED --> REFUNDED, partial refund_amount without explicit upper bound!
+    precondition:
+      - "tx_state == COMPLETED"
+      - "input.amount > 0"
+    effects:
+      tx_state: "REFUNDED"
+      refund_amount: "input.amount"
+    errors:
+      - { code: FORBIDDEN, when: "actor != ADMIN", http: 403 }
+      - { code: INVALID_STATE, when: "tx_state != COMPLETED", http: 409 }
+      - { code: INVALID_AMOUNT, when: "input.amount <= 0", http: 400 }

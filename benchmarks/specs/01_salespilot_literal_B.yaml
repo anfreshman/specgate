@@ -1,0 +1,147 @@
+# Interpretation B of the exact same real PRD:
+# https://github.com/kithmina1999/salespilot/blob/main/docs/Payment_System_Upgrade_PRD.md
+# Engineer B interprets `RejectProof` as cancelling the order (releasing stock),
+# and fixes the greeting button to check `payment_method == BANK_TRANSFER`.
+name: salespilot_payment_prd_literal_B
+source_prd: benchmarks/prds/03_payment_system_upgrade.md
+
+actors: [MERCHANT, CUSTOMER, CRON]
+
+state:
+  allow_cod:
+    type: bool
+    initial: true
+  allow_transfer:
+    type: bool
+    initial: true
+  has_bank_details:
+    type: bool
+    initial: true
+  payment_method:
+    type: enum
+    values: [COD, BANK_TRANSFER]
+    initial: BANK_TRANSFER
+  payment_status:
+    type: enum
+    values: [PENDING, AWAITING_VERIFICATION, PAID, CANCELLED]
+    initial: PENDING
+  order_age_hours:
+    type: int
+    min: 0
+    max: 200
+    initial: 1
+  stock_reserved:
+    type: bool
+    initial: true
+
+invariants:
+  - "allow_cod || allow_transfer"
+  - "allow_transfer => has_bank_details"
+  - "payment_status == CANCELLED => !stock_reserved"
+
+actions:
+  - name: UpdatePaymentSettings
+    actors: [MERCHANT]
+    inputs:
+      allow_cod: { type: bool }
+      allow_transfer: { type: bool }
+      has_bank_details: { type: bool }
+    precondition:
+      - "input.allow_cod || input.allow_transfer"
+      - "input.allow_transfer => input.has_bank_details"
+    effects:
+      allow_cod: "input.allow_cod"
+      allow_transfer: "input.allow_transfer"
+      has_bank_details: "input.has_bank_details"
+    errors:
+      - { code: FORBIDDEN, when: "actor != MERCHANT", http: 403 }
+      - { code: NO_PAYMENT_METHOD, when: "!input.allow_cod && !input.allow_transfer", http: 400 }
+      - { code: MISSING_BANK_DETAILS, when: "input.allow_transfer && !input.has_bank_details", http: 400 }
+    api: { method: POST, path: "/api/settings" }
+
+  - name: SubmitPaymentProof
+    actors: [CUSTOMER]
+    inputs:
+      has_receipt_image: { type: bool }
+    precondition:
+      - "payment_method == BANK_TRANSFER"
+      - "payment_status == PENDING"
+      - "input.has_receipt_image"
+    effects:
+      payment_status: "AWAITING_VERIFICATION"
+    errors:
+      - { code: FORBIDDEN, when: "actor != CUSTOMER", http: 403 }
+      - { code: NOT_BANK_TRANSFER, when: "payment_method != BANK_TRANSFER", http: 400 }
+      - { code: INVALID_STATUS, when: "payment_status != PENDING", http: 409 }
+      - { code: MISSING_RECEIPT, when: "!input.has_receipt_image", http: 400 }
+    api: { method: POST, path: "/api/orders/proof", idempotency_key: true }
+
+  - name: ApproveProof
+    actors: [MERCHANT]
+    precondition:
+      - "payment_status == AWAITING_VERIFICATION"
+    effects:
+      payment_status: "PAID"
+    errors:
+      - { code: FORBIDDEN, when: "actor != MERCHANT", http: 403 }
+      - { code: INVALID_STATUS, when: "payment_status != AWAITING_VERIFICATION", http: 409 }
+    api: { method: POST, path: "/api/orders/approve" }
+
+  - name: RejectProof
+    actors: [MERCHANT]
+    # Interpretation B: rejected proof cancels the order and releases stock
+    precondition:
+      - "payment_status == AWAITING_VERIFICATION"
+    effects:
+      payment_status: "CANCELLED"
+      stock_reserved: "false"
+    errors:
+      - { code: FORBIDDEN, when: "actor != MERCHANT", http: 403 }
+      - { code: INVALID_STATUS, when: "payment_status != AWAITING_VERIFICATION", http: 409 }
+    api: { method: POST, path: "/api/orders/reject" }
+
+  - name: CleanupExpiredOrders
+    actors: [CRON]
+    precondition:
+      - "payment_method == BANK_TRANSFER"
+      - "payment_status == PENDING"
+      - "order_age_hours >= 72"
+    effects:
+      payment_status: "CANCELLED"
+      stock_reserved: "false"
+    errors:
+      - { code: FORBIDDEN, when: "actor != CRON", http: 403 }
+      - { code: NOT_ELIGIBLE, when: "payment_method != BANK_TRANSFER || payment_status != PENDING || order_age_hours < 72", http: 400 }
+
+views:
+  - name: WhatsAppGreetingMenu
+    route: "/bot/greeting"
+    bindings:
+      order_status: "payment_status"
+    controls:
+      - name: submit_proof_btn
+        action: SubmitPaymentProof
+        visible_when: "actor == CUSTOMER && payment_method == BANK_TRANSFER && payment_status == PENDING && allow_transfer"
+        on_error:
+          FORBIDDEN: "ignore"
+          NOT_BANK_TRANSFER: "hide_button"
+          INVALID_STATUS: "refresh_order_status"
+          MISSING_RECEIPT: "ask_user_for_receipt_image"
+
+  - name: MerchantOrderModal
+    route: "/dashboard/orders/{id}"
+    bindings:
+      order_status: "payment_status"
+    controls:
+      - name: approve_btn
+        action: ApproveProof
+        visible_when: "actor == MERCHANT && payment_status == AWAITING_VERIFICATION"
+        on_error:
+          FORBIDDEN: "redirect_login"
+          INVALID_STATUS: "toast_and_refetch"
+      - name: reject_btn
+        action: RejectProof
+        visible_when: "actor == MERCHANT && payment_status == AWAITING_VERIFICATION"
+        on_error:
+          FORBIDDEN: "redirect_login"
+          INVALID_STATUS: "toast_and_refetch"

@@ -1,0 +1,70 @@
+# Formalized directly from real production billing PRD:
+# https://github.com/flexprice/flexprice/blob/main/docs/prds/adaptive-multi-currency-prd.md
+# Interpretation A (following lines 333-341):
+# "Refund credit note -> back to source: Yes, using the rate resolved at refund time (current_rate)"
+name: flexprice_multicurrency_refund_A
+source_prd: benchmarks/prds/04_flexprice_multicurrency.md
+
+actors: [ADMIN, BILLING_ENGINE]
+
+state:
+  invoice_status:
+    type: enum
+    values: [DRAFT, FINALIZED, PAID, REFUNDED]
+    initial: PAID
+  charge_usd:
+    type: int
+    min: 1
+    max: 1000
+    initial: 100
+  current_rate:
+    type: int
+    min: 1
+    max: 200
+    initial: 83
+  frozen_rate:
+    type: int
+    min: 1
+    max: 200
+    initial: 83
+  paid_inr:
+    type: int
+    min: 0
+    max: 200000
+    initial: 8300
+  refunded_inr:
+    type: int
+    min: 0
+    max: 200000
+    initial: 0
+
+invariants:
+  # Paid amount on finalized/paid invoice matches charge_usd * frozen_rate
+  - "(invoice_status == PAID || invoice_status == REFUNDED) => paid_inr == charge_usd * frozen_rate"
+  # Financial safety invariant: A refund back-to-source must NEVER exceed what the customer actually paid!
+  - "refunded_inr <= paid_inr"
+
+actions:
+  - name: UpdateConfiguredRate
+    actors: [ADMIN]
+    inputs:
+      new_rate: { type: int, min: 1, max: 200 }
+    # PRD line 129 & 441: Admin can update configured FX rate; frozen_rate on invoice never changes
+    precondition: []
+    effects:
+      current_rate: "input.new_rate"
+    errors:
+      - { code: FORBIDDEN, when: "actor != ADMIN", http: 403 }
+
+  - name: RefundPaidInvoice
+    actors: [ADMIN]
+    # Interpretation A (PRD line 333): resolves rate at refund time (`current_rate`)!
+    # When admin raises current_rate from 83 -> 100, refunding $100 pays 10000 INR > 8300 INR paid!
+    precondition:
+      - "invoice_status == PAID"
+    effects:
+      invoice_status: "REFUNDED"
+      refunded_inr: "charge_usd * current_rate"
+    errors:
+      - { code: FORBIDDEN, when: "actor != ADMIN", http: 403 }
+      - { code: INVALID_STATUS, when: "invoice_status != PAID", http: 409 }
