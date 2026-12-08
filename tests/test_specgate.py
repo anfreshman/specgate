@@ -501,3 +501,36 @@ def test_blind_2002_line_prd_zero_config_check_pair_and_full_build(tmp_path: Pat
     assert all(r.passed for r in cert.frontend_reports.values())
 
 
+def test_brownfield_delta_merge_and_z3_upgrade_verification(tmp_path: Path) -> None:
+    """v0.6 Brownfield: catches broken legacy invariant & over-refund on buggy delta; certifies clean v2 upgrade."""
+    from specgate.upgrade import DeltaSpec, check_upgrade, merge_spec
+
+    base = SpecIR.from_yaml(SPECS_DIR / "01_salespilot_literal_B.yaml")
+
+    # 1. Buggy delta: breaks legacy RejectProof invariant, over-refunds, and leaks refund_btn onto PENDING!
+    delta_buggy = DeltaSpec.from_yaml(SPECS_DIR / "06_salespilot_v2_delta_buggy.yaml")
+    next_buggy = merge_spec(base, delta_buggy)
+    rep_buggy = check_upgrade(base, next_buggy, delta=delta_buggy)
+    assert not rep_buggy.safe
+    cats = {f.category for f in rep_buggy.findings}
+    assert "LEGACY_INVARIANT_BROKEN" in cats
+    assert "STAGE0_ERROR" in cats
+    assert "INTENTIONAL_CHANGE" in cats  # RejectProof was in patch_actions, still flagged for breaking legacy invariant!
+
+    # 2. Clean delta: zero broken legacy invariants, zero breaking changes, surfaces new PartialRefund race!
+    delta_clean = DeltaSpec.from_yaml(SPECS_DIR / "06_salespilot_v2_delta_clean.yaml")
+    next_clean = merge_spec(base, delta_clean)
+    rep_clean = check_upgrade(base, next_clean, delta=delta_clean)
+    assert rep_clean.safe, rep_clean.render_markdown()
+    new_race_pairs = {(r.action_a, r.action_b) for r in rep_clean.new_races}
+    assert ("PartialRefund", "PartialRefund") in new_race_pairs
+
+    # 3. Full SQLite + TS SDK + Real Chrome Playwright certification on upgraded v2 system!
+    cert = build_and_verify_spec(
+        next_clean, out_dir=tmp_path / "salespilot_v2", run_browser_checks=True, storage="sqlite", num_traces=25
+    )
+    assert cert.passed, cert.summary_lines()
+    assert {"WhatsAppGreetingMenu", "MerchantOrderModal"} <= set(cert.frontend_reports.keys())
+    assert all(r.passed for r in cert.frontend_reports.values())
+
+

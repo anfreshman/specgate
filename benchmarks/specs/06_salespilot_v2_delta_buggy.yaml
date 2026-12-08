@@ -1,0 +1,67 @@
+# Brownfield v1 -> v2 Delta Spec (Careless iteration PRD with classic real-world regressions):
+# Adds Partial Refund on top of existing SalesPilot v1 (`01_salespilot_literal_B.yaml`),
+# but introduces:
+#   1. Over-refund bug (no upper bound `refunded_amount + input.refund <= order_amount`)
+#   2. State bug (always sets PARTIALLY_REFUNDED even when fully refunded)
+#   3. Careless edit to legacy RejectProof (breaks legacy invariant `CANCELLED => !stock_reserved`!)
+#   4. Frontend refund button shown on PENDING orders (`FE_BE_GUARD_MISMATCH`)
+name: salespilot_v2_partial_refund_buggy
+base_spec: benchmarks/specs/01_salespilot_literal_B.yaml
+
+extend_enums:
+  payment_status: [PARTIALLY_REFUNDED, REFUNDED]
+
+add_state:
+  order_amount:
+    type: int
+    min: 1
+    max: 10000
+    initial: 100
+  refunded_amount:
+    type: int
+    min: 0
+    max: 10000
+    initial: 0
+
+add_invariants:
+  - "refunded_amount <= order_amount"
+  - "payment_status == PARTIALLY_REFUNDED => (refunded_amount > 0 && refunded_amount < order_amount)"
+  - "payment_status == REFUNDED => refunded_amount == order_amount"
+
+patch_actions:
+  RejectProof:
+    # Careless engineer accidentally overwrites stock_reserved to true -> breaks legacy invariant!
+    set_effects:
+      stock_reserved: "true"
+
+add_actions:
+  - name: PartialRefund
+    actors: [MERCHANT]
+    inputs:
+      refund: { type: int, min: 1, max: 10000 }
+    precondition:
+      - "payment_status in [PAID, PARTIALLY_REFUNDED]"
+    effects:
+      refunded_amount: "refunded_amount + input.refund"
+      payment_status: "PARTIALLY_REFUNDED"
+    errors:
+      - { code: FORBIDDEN, when: "actor != MERCHANT", http: 403 }
+      - { code: NOT_REFUNDABLE, when: "payment_status not in [PAID, PARTIALLY_REFUNDED]", http: 409 }
+    api:
+      method: POST
+      path: "/api/orders/refund"
+      idempotency_key: true
+
+patch_views:
+  MerchantOrderModal:
+    add_bindings:
+      refunded_amount: "refunded_amount"
+    add_controls:
+      - name: refund_btn
+        action: PartialRefund
+        # Buggy UI guard: allows button in PENDING state too!
+        visible_when: "actor == MERCHANT && payment_status in [PENDING, PAID, PARTIALLY_REFUNDED]"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "redirect_login"
+          NOT_REFUNDABLE: "toast_and_refetch"

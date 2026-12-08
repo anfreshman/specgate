@@ -20,6 +20,7 @@ from specgate.ir import SpecIR
 from specgate.pipeline import build_and_verify_spec
 from specgate.repair import repair_backend_code
 from specgate.scenarios import generate_scenarios
+from specgate.upgrade import DeltaSpec, check_upgrade, merge_spec
 from specgate.verifier import diff_specs, verify_spec
 
 
@@ -90,6 +91,23 @@ def main(argv: list[str] | None = None) -> int:
     p_pair.add_argument("spec_a", help="Path to Literal Spec A YAML")
     p_pair.add_argument("spec_b", help="Path to Defensive Spec B YAML")
     p_pair.add_argument("--out", default=None, help="Optional path to write Markdown decision report")
+
+    p_merge = sub.add_parser(
+        "merge",
+        help="Brownfield mode: merge an incremental DeltaSpec YAML onto a baseline SpecIR YAML",
+    )
+    p_merge.add_argument("base", help="Path to baseline SpecIR YAML")
+    p_merge.add_argument("delta", help="Path to incremental DeltaSpec YAML")
+    p_merge.add_argument("--out", required=True, help="Output path for merged next SpecIR YAML")
+
+    p_upg = sub.add_parser(
+        "check-upgrade",
+        help="Brownfield mode: Z3 cross-version regression, breaking-change, and new-race proof (base -> next)",
+    )
+    p_upg.add_argument("base", help="Path to baseline SpecIR YAML")
+    p_upg.add_argument("next_spec", help="Path to upgraded next SpecIR YAML")
+    p_upg.add_argument("--delta", default=None, help="Optional DeltaSpec YAML to distinguish intentional vs unexpected changes")
+    p_upg.add_argument("--out", default=None, help="Optional path to write Markdown upgrade report")
 
     args = parser.parse_args(argv)
 
@@ -201,6 +219,35 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out).write_text(md, encoding="utf-8")
         print(md)
         return 0 if (rep_b.passed and diff_rep.equivalent) else 1
+
+    if args.cmd == "merge":
+        import yaml
+
+        base = SpecIR.from_yaml(args.base)
+        delta = DeltaSpec.from_yaml(args.delta)
+        merged = merge_spec(base, delta)
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            yaml.safe_dump(merged.model_dump(exclude_none=True), sort_keys=False),
+            encoding="utf-8",
+        )
+        print(
+            f"[SpecGate Merge] {base.name} + {delta.name} -> {out_path} "
+            f"({len(merged.state)} state fields, {len(merged.invariants)} invariants, {len(merged.actions)} actions)"
+        )
+        return 0
+
+    if args.cmd == "check-upgrade":
+        base = SpecIR.from_yaml(args.base)
+        next_sp = SpecIR.from_yaml(args.next_spec)
+        delta_obj = DeltaSpec.from_yaml(args.delta) if args.delta else None
+        rep = check_upgrade(base, next_sp, delta=delta_obj)
+        md = rep.render_markdown()
+        if args.out:
+            Path(args.out).write_text(md, encoding="utf-8")
+        print(md)
+        return 0 if rep.safe else 1
 
     return 2
 

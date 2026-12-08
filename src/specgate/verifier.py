@@ -670,7 +670,7 @@ def diff_specs(spec_a: SpecIR, spec_b: SpecIR) -> DiffReport:
         env_a, _, in_dom_a, in_enums_a = ctx_a.make_action_env(act_a)
         env_b, _, in_dom_b, in_enums_b = ctx_b.make_action_env(act_b)
         merged_env = {**env_a, **env_b}
-        merged_enums = in_enums_a | in_enums_b
+        merged_enums = ctx_b.enum_fields | in_enums_a | in_enums_b
 
         allowed_a = ctx_a.action_allowed_z3(act_a, env_a)
         allowed_b = ctx_b.action_allowed_z3(act_b, env_b)

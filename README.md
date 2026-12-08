@@ -90,6 +90,22 @@ uv run specgate build benchmarks/specs/01_salespilot_literal_B.yaml \
   --storage sqlite
 ```
 
+### Brownfield / Existing System Iterative Upgrades (`merge` & `check-upgrade`)
+
+When a PRD only describes incremental changes to an existing system, keep legacy invariants locked and verify cross-version safety before touching code:
+
+```bash
+# Merge incremental DeltaSpec onto baseline SpecIR (preserving all legacy invariants)
+uv run specgate merge benchmarks/specs/01_salespilot_literal_B.yaml \
+  benchmarks/specs/06_salespilot_v2_delta_clean.yaml \
+  --out dist/salespilot_v2.yaml
+
+# Prove zero broken legacy invariants, zero unexpected breaking changes, and surface new races
+uv run specgate check-upgrade benchmarks/specs/01_salespilot_literal_B.yaml \
+  dist/salespilot_v2.yaml \
+  --delta benchmarks/specs/06_salespilot_v2_delta_clean.yaml
+```
+
 ### Counterexample-Guided Auto-Repair on Custom Backends
 
 ```bash

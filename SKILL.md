@@ -42,3 +42,17 @@ This single command:
 - Keep `spec.frozen.yaml` **read-only** while modifying implementation code.
 - For external frontends: `uv run specgate verify-ui spec.frozen.yaml --view <ViewName> --url <http://...>`
 - Whenever conformance fails, use SpecGate's delta-shrunk minimal reproducer (`1-3` steps) to fix the implementation and re-run until `CERTIFIED PASS`.
+
+## Brownfield / Existing System Iteration Workflow
+
+When iterating on an existing codebase where the PRD only describes incremental changes:
+
+1. **Extract a Bounded Context Slice**: Reverse-extract `base_spec.yaml` for ONLY the affected state machine / views, and verify it against the unmodified legacy system first (aligning the baseline and catching any pre-existing bugs).
+2. **Write an Incremental `delta.yaml`**: Declare only `extend_enums`, `add_state`, `add_invariants`, `add_actions`, `patch_actions`, and `patch_views` — all legacy invariants are automatically preserved.
+3. **Merge & Run Z3 Cross-Version Upgrade Proof**:
+   ```bash
+   uv run specgate merge base_spec.yaml delta.yaml --out next_spec.yaml
+   uv run specgate check-upgrade base_spec.yaml next_spec.yaml --delta delta.yaml --out upgrade_report.md
+   ```
+   Confirm `UPGRADE SAFE` (zero broken legacy invariants, zero unexpected breaking changes, zero legacy UI drift on new enum states) and review newly introduced concurrency race pairs.
+4. **Modify Existing Code & Re-Verify**: Apply incremental changes in the existing repo, verify against `next_spec.yaml`, then commit `next_spec.yaml` as the new living baseline `base_spec.yaml`.

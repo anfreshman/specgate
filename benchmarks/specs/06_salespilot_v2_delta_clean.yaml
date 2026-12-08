@@ -1,0 +1,60 @@
+# Brownfield v1 -> v2 Delta Spec (Verified safe iteration):
+# Adds Partial Refund cleanly on top of SalesPilot v1 (`01_salespilot_literal_B.yaml`)
+# with zero legacy breaking changes, full financial conservation, and aligned FE/BE guards.
+name: salespilot_v2_partial_refund_clean
+base_spec: benchmarks/specs/01_salespilot_literal_B.yaml
+
+extend_enums:
+  payment_status: [PARTIALLY_REFUNDED, REFUNDED]
+
+add_state:
+  order_amount:
+    type: int
+    min: 1
+    max: 10000
+    initial: 100
+  refunded_amount:
+    type: int
+    min: 0
+    max: 10000
+    initial: 0
+
+add_invariants:
+  - "refunded_amount <= order_amount"
+  - "payment_status in [PENDING, AWAITING_VERIFICATION, CANCELLED] => refunded_amount == 0"
+  - "payment_status == PARTIALLY_REFUNDED => (refunded_amount > 0 && refunded_amount < order_amount)"
+  - "payment_status == REFUNDED => refunded_amount == order_amount"
+
+add_actions:
+  - name: PartialRefund
+    actors: [MERCHANT]
+    inputs:
+      refund: { type: int, min: 1, max: 10000 }
+    precondition:
+      - "payment_status in [PAID, PARTIALLY_REFUNDED]"
+      - "refunded_amount + input.refund <= order_amount"
+    effects:
+      refunded_amount: "refunded_amount + input.refund"
+      payment_status: "if refunded_amount + input.refund == order_amount then REFUNDED else PARTIALLY_REFUNDED"
+    errors:
+      - { code: FORBIDDEN, when: "actor != MERCHANT", http: 403 }
+      - { code: NOT_REFUNDABLE, when: "payment_status not in [PAID, PARTIALLY_REFUNDED]", http: 409 }
+      - { code: EXCEEDS_REMAINING, when: "refunded_amount + input.refund > order_amount", http: 400 }
+    api:
+      method: POST
+      path: "/api/orders/refund"
+      idempotency_key: true
+
+patch_views:
+  MerchantOrderModal:
+    add_bindings:
+      refunded_amount: "refunded_amount"
+    add_controls:
+      - name: refund_btn
+        action: PartialRefund
+        visible_when: "actor == MERCHANT && payment_status in [PAID, PARTIALLY_REFUNDED] && refunded_amount < order_amount"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "redirect_login"
+          NOT_REFUNDABLE: "toast_and_refetch"
+          EXCEEDS_REMAINING: "show_amount_error"
