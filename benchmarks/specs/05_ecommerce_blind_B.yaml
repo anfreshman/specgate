@@ -1,0 +1,340 @@
+name: ecommerce_order_processing_B
+source_prd: benchmarks/prds/02_ecommerce_order_processing.md
+actors: [CUSTOMER, SAGA_ORCHESTRATOR, ADMIN]
+state:
+  order_status:
+    type: enum
+    values: [NONE, PENDING, CONFIRMED, FAILED, COMPENSATED]
+    initial: NONE
+  order_quantity:
+    type: int
+    min: 0
+    initial: 0
+  order_total:
+    type: int
+    min: 0
+    initial: 0
+  payment_status:
+    type: enum
+    values: [NONE, PENDING, PROCESSED, FAILED, REFUNDED]
+    initial: NONE
+  payment_attempts:
+    type: int
+    min: 0
+    initial: 0
+  available_stock:
+    type: int
+    min: 0
+    initial: 10
+  reserved_stock:
+    type: int
+    min: 0
+    initial: 0
+  reservation_status:
+    type: enum
+    values: [NONE, RESERVED, RELEASED]
+    initial: NONE
+  reservation_expired:
+    type: bool
+    initial: false
+  shipment_status:
+    type: enum
+    values: [NONE, CREATED, DISPATCHED, IN_TRANSIT, DELIVERED, CANCELLED]
+    initial: NONE
+  notification_sent:
+    type: bool
+    initial: false
+  saga_status:
+    type: enum
+    values: [IDLE, RUNNING, COMPLETED, COMPENSATING, COMPENSATED]
+    initial: IDLE
+  saga_step:
+    type: enum
+    values:
+      - NONE
+      - PAYMENT_PENDING
+      - INVENTORY_PENDING
+      - SHIPPING_PENDING
+      - NOTIFICATION_PENDING
+      - PAYMENT_COMPENSATION
+      - INVENTORY_COMPENSATION
+      - DONE
+    initial: NONE
+
+invariants:
+  - "available_stock >= 0 && reserved_stock >= 0 && payment_attempts >= 0"
+  - "order_status == NONE => order_quantity == 0 && order_total == 0 && payment_status == NONE && reservation_status == NONE && reserved_stock == 0 && shipment_status == NONE && notification_sent == false && saga_status == IDLE && saga_step == NONE"
+  - "order_status != NONE => order_quantity > 0 && order_total > 0"
+  - "reservation_status == RESERVED => reserved_stock >= order_quantity && order_quantity > 0"
+  - "order_status == CONFIRMED => payment_status == PROCESSED && reservation_status == RESERVED && reservation_expired == false && shipment_status in [CREATED, DISPATCHED, IN_TRANSIT, DELIVERED] && notification_sent == true && saga_status == COMPLETED && saga_step == DONE"
+  - "order_status == COMPENSATED => reservation_status != RESERVED && payment_status != PROCESSED && shipment_status in [NONE, CANCELLED] && saga_status == COMPENSATED && saga_step == DONE"
+  - "order_status == FAILED => payment_status == FAILED && reservation_status != RESERVED && shipment_status in [NONE, CANCELLED] && saga_status == COMPENSATED && saga_step == DONE"
+
+actions:
+  - name: CreateOrder
+    actors: [CUSTOMER]
+    inputs:
+      quantity: { type: int, min: 0 }
+      total_amount: { type: int, min: 0 }
+      has_valid_customer: { type: bool }
+      has_valid_items: { type: bool }
+    precondition:
+      - "order_status == NONE"
+      - "input.has_valid_customer == true"
+      - "input.has_valid_items == true"
+      - "input.quantity > 0"
+      - "input.total_amount > 0"
+    effects:
+      order_status: "PENDING"
+      order_quantity: "input.quantity"
+      order_total: "input.total_amount"
+      payment_status: "PENDING"
+      saga_status: "RUNNING"
+      saga_step: "PAYMENT_PENDING"
+    errors:
+      - { code: FORBIDDEN, when: "actor != CUSTOMER", http: 403 }
+      - { code: ORDER_ALREADY_EXISTS, when: "order_status != NONE", http: 409 }
+      - { code: INVALID_ORDER, when: "input.has_valid_customer == false || input.has_valid_items == false", http: 400 }
+      - { code: INVALID_QUANTITY_OR_AMOUNT, when: "input.quantity <= 0 || input.total_amount <= 0", http: 400 }
+    api:
+      method: POST
+      path: "/orders"
+      idempotency_key: true
+
+  - name: ProcessPayment
+    actors: [SAGA_ORCHESTRATOR]
+    inputs:
+      payment_succeeded: { type: bool }
+    precondition:
+      - "order_status == PENDING"
+      - "payment_status == PENDING"
+      - "saga_status == RUNNING"
+      - "saga_step == PAYMENT_PENDING"
+      - "reservation_status != RESERVED"
+      - "shipment_status in [NONE, CANCELLED]"
+    effects:
+      payment_attempts: "payment_attempts + 1"
+      payment_status: "if input.payment_succeeded then PROCESSED else FAILED"
+      saga_step: "if input.payment_succeeded then INVENTORY_PENDING else DONE"
+      saga_status: "if input.payment_succeeded then RUNNING else COMPENSATED"
+      order_status: "if input.payment_succeeded then order_status else FAILED"
+    errors:
+      - { code: FORBIDDEN, when: "actor != SAGA_ORCHESTRATOR", http: 403 }
+      - { code: INVALID_ORDER_STATE, when: "order_status != PENDING || payment_status != PENDING", http: 409 }
+      - { code: INVALID_SAGA_STEP, when: "saga_status != RUNNING || saga_step != PAYMENT_PENDING", http: 409 }
+      - { code: INVALID_FULFILLMENT_STATE, when: "reservation_status == RESERVED || shipment_status not in [NONE, CANCELLED]", http: 409 }
+    api:
+      method: POST
+      path: "/payments"
+      idempotency_key: true
+
+  - name: ReserveStock
+    actors: [SAGA_ORCHESTRATOR]
+    inputs: {}
+    precondition:
+      - "order_status == PENDING"
+      - "payment_status == PROCESSED"
+      - "reservation_status == NONE"
+      - "saga_status == RUNNING"
+      - "saga_step == INVENTORY_PENDING"
+    effects:
+      available_stock: "if available_stock >= order_quantity then available_stock - order_quantity else available_stock"
+      reserved_stock: "if available_stock >= order_quantity then reserved_stock + order_quantity else reserved_stock"
+      reservation_status: "if available_stock >= order_quantity then RESERVED else reservation_status"
+      saga_status: "if available_stock >= order_quantity then RUNNING else COMPENSATING"
+      saga_step: "if available_stock >= order_quantity then SHIPPING_PENDING else PAYMENT_COMPENSATION"
+    errors:
+      - { code: FORBIDDEN, when: "actor != SAGA_ORCHESTRATOR", http: 403 }
+      - { code: INVALID_ORDER_STATE, when: "order_status != PENDING || payment_status != PROCESSED", http: 409 }
+      - { code: ALREADY_RESERVED, when: "reservation_status != NONE", http: 409 }
+      - { code: INVALID_SAGA_STEP, when: "saga_status != RUNNING || saga_step != INVENTORY_PENDING", http: 409 }
+    api:
+      method: POST
+      path: "/inventory/reserve"
+      idempotency_key: true
+
+  - name: CreateShipment
+    actors: [SAGA_ORCHESTRATOR]
+    inputs:
+      carrier_succeeded: { type: bool }
+    precondition:
+      - "order_status == PENDING"
+      - "payment_status == PROCESSED"
+      - "reservation_status == RESERVED"
+      - "reservation_expired == false"
+      - "shipment_status == NONE"
+      - "saga_status == RUNNING"
+      - "saga_step == SHIPPING_PENDING"
+    effects:
+      shipment_status: "if input.carrier_succeeded then CREATED else shipment_status"
+      saga_status: "if input.carrier_succeeded then RUNNING else COMPENSATING"
+      saga_step: "if input.carrier_succeeded then NOTIFICATION_PENDING else INVENTORY_COMPENSATION"
+    errors:
+      - { code: FORBIDDEN, when: "actor != SAGA_ORCHESTRATOR", http: 403 }
+      - { code: INVALID_ORDER_STATE, when: "order_status != PENDING || payment_status != PROCESSED", http: 409 }
+      - { code: STOCK_NOT_RESERVED, when: "reservation_status != RESERVED", http: 409 }
+      - { code: RESERVATION_EXPIRED, when: "reservation_expired == true", http: 409 }
+      - { code: SHIPMENT_ALREADY_EXISTS, when: "shipment_status != NONE", http: 409 }
+      - { code: INVALID_SAGA_STEP, when: "saga_status != RUNNING || saga_step != SHIPPING_PENDING", http: 409 }
+    api:
+      method: POST
+      path: "/shipments"
+      idempotency_key: true
+
+  - name: ConfirmOrder
+    actors: [SAGA_ORCHESTRATOR]
+    inputs: {}
+    precondition:
+      - "order_status == PENDING"
+      - "payment_status == PROCESSED"
+      - "reservation_status == RESERVED"
+      - "reservation_expired == false"
+      - "shipment_status in [CREATED, DISPATCHED, IN_TRANSIT, DELIVERED]"
+      - "saga_status == RUNNING"
+      - "saga_step == NOTIFICATION_PENDING"
+    effects:
+      notification_sent: "true"
+      saga_status: "COMPLETED"
+      saga_step: "DONE"
+      order_status: "CONFIRMED"
+    errors:
+      - { code: FORBIDDEN, when: "actor != SAGA_ORCHESTRATOR", http: 403 }
+      - { code: ORDER_NOT_PENDING, when: "order_status != PENDING", http: 409 }
+      - { code: PAYMENT_NOT_PROCESSED, when: "payment_status != PROCESSED", http: 409 }
+      - { code: STOCK_NOT_RESERVED, when: "reservation_status != RESERVED", http: 409 }
+      - { code: RESERVATION_EXPIRED, when: "reservation_expired == true", http: 409 }
+      - { code: SHIPMENT_NOT_ACTIVE, when: "shipment_status not in [CREATED, DISPATCHED, IN_TRANSIT, DELIVERED]", http: 409 }
+      - { code: INVALID_SAGA_STEP, when: "saga_status != RUNNING || saga_step != NOTIFICATION_PENDING", http: 409 }
+    api:
+      method: POST
+      path: "/notifications"
+      idempotency_key: true
+
+  - name: ReleaseStock
+    actors: [SAGA_ORCHESTRATOR, ADMIN]
+    inputs: {}
+    precondition:
+      - "order_status == PENDING"
+      - "saga_status == COMPENSATING"
+      - "saga_step == INVENTORY_COMPENSATION"
+      - "reservation_status == RESERVED"
+      - "reserved_stock >= order_quantity"
+    effects:
+      available_stock: "available_stock + order_quantity"
+      reserved_stock: "reserved_stock - order_quantity"
+      reservation_status: "RELEASED"
+      saga_step: "PAYMENT_COMPENSATION"
+    errors:
+      - { code: FORBIDDEN, when: "actor not in [SAGA_ORCHESTRATOR, ADMIN]", http: 403 }
+      - { code: INVALID_ORDER_STATE, when: "order_status != PENDING", http: 409 }
+      - { code: NOT_COMPENSATING, when: "saga_status != COMPENSATING || saga_step != INVENTORY_COMPENSATION", http: 409 }
+      - { code: NO_ACTIVE_RESERVATION, when: "reservation_status != RESERVED || reserved_stock < order_quantity", http: 409 }
+    api:
+      method: POST
+      path: "/inventory/release"
+      idempotency_key: true
+
+  - name: RefundPayment
+    actors: [SAGA_ORCHESTRATOR, ADMIN]
+    inputs: {}
+    precondition:
+      - "order_status == PENDING"
+      - "payment_status == PROCESSED"
+      - "reservation_status != RESERVED"
+      - "shipment_status in [NONE, CANCELLED]"
+      - "saga_status == COMPENSATING"
+      - "saga_step == PAYMENT_COMPENSATION"
+    effects:
+      payment_status: "REFUNDED"
+      saga_status: "COMPENSATED"
+      saga_step: "DONE"
+      order_status: "COMPENSATED"
+    errors:
+      - { code: FORBIDDEN, when: "actor not in [SAGA_ORCHESTRATOR, ADMIN]", http: 403 }
+      - { code: INVALID_ORDER_STATE, when: "order_status != PENDING", http: 409 }
+      - { code: PAYMENT_NOT_REFUNDABLE, when: "payment_status != PROCESSED", http: 409 }
+      - { code: STOCK_STILL_RESERVED, when: "reservation_status == RESERVED", http: 409 }
+      - { code: SHIPMENT_STILL_ACTIVE, when: "shipment_status not in [NONE, CANCELLED]", http: 409 }
+      - { code: NOT_COMPENSATING, when: "saga_status != COMPENSATING || saga_step != PAYMENT_COMPENSATION", http: 409 }
+    api:
+      method: POST
+      path: "/payments/{id}/refund"
+      idempotency_key: true
+
+  - name: CancelShipment
+    actors: [SAGA_ORCHESTRATOR, ADMIN]
+    inputs: {}
+    precondition:
+      - "shipment_status == CREATED"
+      - "order_status != CONFIRMED"
+    effects:
+      shipment_status: "CANCELLED"
+    errors:
+      - { code: FORBIDDEN, when: "actor not in [SAGA_ORCHESTRATOR, ADMIN]", http: 403 }
+      - { code: SHIPMENT_NOT_FOUND, when: "shipment_status == NONE", http: 404 }
+      - { code: SHIPMENT_NOT_CANCELLABLE, when: "shipment_status in [DISPATCHED, IN_TRANSIT, DELIVERED, CANCELLED]", http: 409 }
+      - { code: ORDER_ALREADY_CONFIRMED, when: "order_status == CONFIRMED", http: 409 }
+    api:
+      method: POST
+      path: "/shipments/{id}/cancel"
+      idempotency_key: true
+
+views:
+  - name: OrderDetailView
+    route: "/orders/:id"
+    bindings:
+      order_status_badge: "order_status"
+      order_total_label: "order_total"
+      order_quantity_label: "order_quantity"
+      payment_status_badge: "payment_status"
+      shipment_status_badge: "shipment_status"
+    controls:
+      - name: submit_order_button
+        action: CreateOrder
+        visible_when: "actor == CUSTOMER && order_status == NONE"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "show_forbidden_toast"
+          ORDER_ALREADY_EXISTS: "show_conflict_toast"
+          INVALID_ORDER: "show_validation_error"
+          INVALID_QUANTITY_OR_AMOUNT: "show_validation_error"
+
+  - name: SagaAdminView
+    route: "/admin/sagas/:id"
+    bindings:
+      saga_status_badge: "saga_status"
+      saga_step_label: "saga_step"
+      order_status_badge: "order_status"
+      payment_status_badge: "payment_status"
+      reservation_status_badge: "reservation_status"
+      shipment_status_badge: "shipment_status"
+    controls:
+      - name: release_stock_button
+        action: ReleaseStock
+        visible_when: "actor == ADMIN && order_status == PENDING && saga_status == COMPENSATING && saga_step == INVENTORY_COMPENSATION && reservation_status == RESERVED && reserved_stock >= order_quantity"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "show_forbidden_toast"
+          INVALID_ORDER_STATE: "show_order_state_error"
+          NOT_COMPENSATING: "show_saga_state_error"
+          NO_ACTIVE_RESERVATION: "show_reservation_error"
+      - name: refund_payment_button
+        action: RefundPayment
+        visible_when: "actor == ADMIN && order_status == PENDING && payment_status == PROCESSED && reservation_status != RESERVED && shipment_status in [NONE, CANCELLED] && saga_status == COMPENSATING && saga_step == PAYMENT_COMPENSATION"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "show_forbidden_toast"
+          INVALID_ORDER_STATE: "show_order_state_error"
+          PAYMENT_NOT_REFUNDABLE: "show_payment_error"
+          STOCK_STILL_RESERVED: "show_reservation_error"
+          SHIPMENT_STILL_ACTIVE: "show_shipment_error"
+          NOT_COMPENSATING: "show_saga_state_error"
+      - name: cancel_shipment_button
+        action: CancelShipment
+        visible_when: "actor == ADMIN && shipment_status == CREATED && order_status != CONFIRMED"
+        lock_on_submit: true
+        on_error:
+          FORBIDDEN: "show_forbidden_toast"
+          SHIPMENT_NOT_FOUND: "show_not_found_toast"
+          SHIPMENT_NOT_CANCELLABLE: "show_shipment_state_error"
+          ORDER_ALREADY_CONFIRMED: "show_order_confirmed_error"

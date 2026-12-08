@@ -58,7 +58,20 @@ uv run specgate diff benchmarks/specs/01_salespilot_literal_A.yaml benchmarks/sp
 uv run specgate scenarios benchmarks/specs/01_salespilot_literal_B.yaml
 ```
 
-### Compile a Markdown PRD via LLM Dual-Formalization
+### Zero-Config Agent-Native Mode (Recommended inside Coding Agents)
+
+When running inside Antigravity, Claude Code, Codex, or Cursor, **no external LLM API key is needed** — the host agent itself runs isolated Persona A / Persona B formalization using [`SKILL.md`](SKILL.md), and invokes SpecGate as the deterministic Z3 + Playwright oracle:
+
+```bash
+# 1. Print exact Persona A (literal) / Persona B (defensive) prompts for the host agent
+uv run specgate prompt benchmarks/prds/02_ecommerce_order_processing.md --persona literal
+uv run specgate prompt benchmarks/prds/02_ecommerce_order_processing.md --persona defensive --skeleton spec_a.yaml
+
+# 2. Run zero-config Z3 Stage 0 + Dual-Diff + PM Sign-Off Question synthesis
+uv run specgate check-pair benchmarks/specs/05_ecommerce_blind_A.yaml benchmarks/specs/05_ecommerce_blind_B.yaml --out report.md
+```
+
+### Standalone CLI Mode (Optional External OpenAI-Compatible API)
 
 Works with any OpenAI-compatible endpoint (OpenAI, DeepSeek, OpenRouter, local Ollama/vLLM):
 

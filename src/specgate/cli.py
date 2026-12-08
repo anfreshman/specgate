@@ -7,7 +7,15 @@ import sys
 from pathlib import Path
 
 from specgate.browser_adapter import SpecMockServer, verify_frontend_with_playwright
-from specgate.compiler import OpenAICompatibleClient, compile_prd_file
+from specgate.compiler import (
+    _DEFENSIVE_SYSTEM_PROMPT,
+    _LITERAL_SYSTEM_PROMPT,
+    CompilationResult,
+    CompileAttempt,
+    OpenAICompatibleClient,
+    build_ambiguity_questions,
+    compile_prd_file,
+)
 from specgate.ir import SpecIR
 from specgate.pipeline import build_and_verify_spec
 from specgate.repair import repair_backend_code
@@ -66,6 +74,22 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--rounds", type=int, default=3, help="Max repair rounds")
     p_rep.add_argument("--model", default=None, help="LLM model name override")
     p_rep.add_argument("--base-url", default=None, help="OpenAI-compatible base URL override")
+
+    p_prompt = sub.add_parser(
+        "prompt",
+        help="Zero-config Agent-Native mode: print Persona A/B formalization prompt for the host coding agent",
+    )
+    p_prompt.add_argument("prd", help="Path to Markdown PRD file")
+    p_prompt.add_argument("--persona", choices=["literal", "defensive"], default="literal")
+    p_prompt.add_argument("--skeleton", default=None, help="Optional Spec A YAML path so Persona B reuses symbol names")
+
+    p_pair = sub.add_parser(
+        "check-pair",
+        help="Zero-config Agent-Native mode: run Stage 0 Z3 + Dual-Diff + PM sign-off report on Agent-generated Spec A & B",
+    )
+    p_pair.add_argument("spec_a", help="Path to Literal Spec A YAML")
+    p_pair.add_argument("spec_b", help="Path to Defensive Spec B YAML")
+    p_pair.add_argument("--out", default=None, help="Optional path to write Markdown decision report")
 
     args = parser.parse_args(argv)
 
@@ -142,6 +166,41 @@ def main(argv: list[str] | None = None) -> int:
             out_path.write_text(res.final_code, encoding="utf-8")
             print(f"  Wrote certified backend to: {out_path}")
         return 0 if res.passed else 1
+
+    if args.cmd == "prompt":
+        prd_text = Path(args.prd).read_text(encoding="utf-8")
+        sys_p = _LITERAL_SYSTEM_PROMPT if args.persona == "literal" else _DEFENSIVE_SYSTEM_PROMPT
+        out_parts = [f"=== SYSTEM ({args.persona.upper()}) ===", sys_p, "", "=== USER ===", f"Formalize this PRD into SpecIR YAML:\n\n{prd_text}"]
+        if args.skeleton:
+            skel = Path(args.skeleton).read_text(encoding="utf-8")
+            out_parts.append(
+                f"\nReuse the same `actors`, `state` field names, and `actions` names as:\n```yaml\n{skel}\n```"
+            )
+        print("\n".join(out_parts))
+        return 0
+
+    if args.cmd == "check-pair":
+        pa, pb = Path(args.spec_a), Path(args.spec_b)
+        spec_a, spec_b = SpecIR.from_yaml(pa), SpecIR.from_yaml(pb)
+        rep_a, rep_b = verify_spec(spec_a), verify_spec(spec_b)
+        diff_rep = diff_specs(spec_a, spec_b)
+        questions = build_ambiguity_questions(rep_a, diff_rep)
+        chosen = spec_b if rep_b.passed else spec_a
+        result = CompilationResult(
+            prd_source=spec_a.source_prd or str(pa),
+            attempt_a=CompileAttempt(spec=spec_a, raw_yaml=pa.read_text(encoding="utf-8"), attempts=1),
+            attempt_b=CompileAttempt(spec=spec_b, raw_yaml=pb.read_text(encoding="utf-8"), attempts=1),
+            report_a=rep_a,
+            report_b=rep_b,
+            diff_report=diff_rep,
+            questions=questions,
+            scenarios=generate_scenarios(chosen),
+        )
+        md = result.render_markdown()
+        if args.out:
+            Path(args.out).write_text(md, encoding="utf-8")
+        print(md)
+        return 0 if (rep_b.passed and diff_rep.equivalent) else 1
 
     return 2
 

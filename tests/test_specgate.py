@@ -470,3 +470,34 @@ def test_counterexample_guided_auto_repair_loop() -> None:
     assert "INVARIANT_VIOLATION" in llm.received_prompts[0] or "RejectProof" in llm.received_prompts[0]
 
 
+def test_blind_2002_line_prd_zero_config_check_pair_and_full_build(tmp_path: Path) -> None:
+    """v0.5: Zero-config Agent-Native `check-pair` + full SQLite + Real Chrome build on blind 2002-line PRD."""
+    from specgate.cli import main as cli_main
+
+    report_out = tmp_path / "blind_ecom_report.md"
+    rc = cli_main(
+        [
+            "check-pair",
+            str(SPECS_DIR / "05_ecommerce_blind_A.yaml"),
+            str(SPECS_DIR / "05_ecommerce_blind_B.yaml"),
+            "--out",
+            str(report_out),
+        ]
+    )
+    assert rc == 1  # Divergent A vs B -> PM sign-off questions emitted
+    md = report_out.read_text(encoding="utf-8")
+    assert "Z3_DUAL_DIFF" in md and "STAGE0_PRD_BUG" in md
+
+    spec_b = SpecIR.from_yaml(SPECS_DIR / "05_ecommerce_blind_B.yaml")
+    cert = build_and_verify_spec(
+        spec_b, out_dir=tmp_path / "blind_ecom_dist", run_browser_checks=True, storage="sqlite", num_traces=25
+    )
+    assert cert.passed, cert.summary_lines()
+    assert cert.backend_report is not None
+    assert cert.backend_report.z3_branch_checks >= 40
+    assert cert.backend_report.concurrent_races_tested >= 8
+    assert cert.backend_report.idempotency_checks >= 8
+    assert {"OrderDetailView", "SagaAdminView"} <= set(cert.frontend_reports.keys())
+    assert all(r.passed for r in cert.frontend_reports.values())
+
+

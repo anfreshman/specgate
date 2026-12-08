@@ -24,6 +24,16 @@ from specgate.ir import ActionSpec, SpecIR
 from specgate.verifier import _Z3Context
 
 
+def _goto_and_wait_state(page: Any, url: str) -> None:
+    """Navigate and wait for initial `/_spec/state` hydration without 500ms networkidle penalty."""
+    try:
+        with page.expect_response(lambda r: "/_spec/state" in r.url, timeout=4000):
+            page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(20)
+    except Exception:  # noqa: BLE001
+        page.goto(url, wait_until="networkidle")
+
+
 def find_system_browser() -> str | None:
     """Locate an already-installed Chrome or Edge executable to avoid downloading browser binaries."""
     env_path = os.getenv("SPECGATE_BROWSER_PATH")
@@ -286,7 +296,7 @@ def verify_frontend_with_playwright(
                     else:
                         url = f"{target_base}/?actor={actor}&api={mock_server.base_url}"
 
-                    page.goto(url, wait_until="networkidle")
+                    _goto_and_wait_state(page, url)
                     expected = oracle.evaluate_view(view_name, actor, state)
 
                     if page_errors:
@@ -378,7 +388,7 @@ def verify_frontend_with_playwright(
                             mock_server.reset_stats()
                             mock_server.set_state(state)
                             mock_server.set_fault(delay_ms=opts.double_click_delay_ms, force_error=None)
-                            page.goto(url, wait_until="networkidle")
+                            _goto_and_wait_state(page, url)
                             for sel, val in opts.pre_submit_fill.items():
                                 if page.locator(sel).count() > 0:
                                     page.locator(sel).first.fill(val)
@@ -420,7 +430,7 @@ def verify_frontend_with_playwright(
                                     force_error=err_code,
                                     force_http=err_http_map.get(err_code, 409),
                                 )
-                                page.goto(url, wait_until="networkidle")
+                                _goto_and_wait_state(page, url)
                                 typed_val = "keep-me-123"
                                 inp = page.locator(opts.input_selector)
                                 had_input = inp.count() > 0 and inp.first.is_visible()

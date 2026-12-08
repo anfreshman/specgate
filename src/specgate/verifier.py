@@ -407,8 +407,9 @@ def verify_spec(spec: SpecIR) -> VerificationReport:
                     )
                 )
 
-    # 5. Bounded Model Checking (multi-step reachability from initial lifecycle state)
-    bmc_findings, bmc_checks = check_bounded_reachability(spec, max_depth=4)
+    # 5. Bounded Model Checking (incremental iterative-deepening reachability from initial state)
+    bmc_depth = min(max(len(spec.actions), 4), 6)
+    bmc_findings, bmc_checks = check_bounded_reachability(spec, max_depth=bmc_depth)
     findings.extend(bmc_findings)
     checks += bmc_checks
 
@@ -556,8 +557,8 @@ def detect_race_conditions(spec: SpecIR) -> tuple[list[RaceCondition], int]:
     return races, checks
 
 
-def check_bounded_reachability(spec: SpecIR, max_depth: int = 4) -> tuple[list[Finding], int]:
-    """Bounded Model Checking (BMC): check if every action is reachable from initial lifecycle state."""
+def check_bounded_reachability(spec: SpecIR, max_depth: int = 6) -> tuple[list[Finding], int]:
+    """Incremental iterative-deepening BMC using a single Z3 solver with push/pop."""
     if not all(f.initial is not None for f in spec.state.values()):
         return [], 0
 
@@ -566,76 +567,80 @@ def check_bounded_reachability(spec: SpecIR, max_depth: int = 4) -> tuple[list[F
     for act in spec.actions:
         mutated_fields.update(act.effects.keys())
 
-    # Build symbolic states S_0 .. S_{max_depth}
-    step_states: list[dict[str, z3.ExprRef]] = []
-    step_domains: list[z3.BoolRef] = []
-    for t in range(max_depth + 1):
+    s = z3.Solver()
+    s.set("timeout", 2500)
+
+    def make_step_state(t: int) -> dict[str, z3.ExprRef]:
         st_t: dict[str, z3.ExprRef] = {}
         for fname, fspec in spec.state.items():
             var, dom = ctx._make_var(f"{fname}__t{t}", fspec)
             st_t[fname] = var
-            step_domains.extend(dom)
-        step_states.append(st_t)
+            s.add(*dom)
+        return st_t
 
-    # Initial constraints on S_0: mutable fields pinned to `initial`; environmental fields satisfy invariants
-    init_constraints: list[z3.BoolRef] = list(ctx.invariants_z3({"actor": ctx.actor_var, **step_states[0]}))
+    st_prev = make_step_state(0)
+    s.add(*ctx.invariants_z3({"actor": ctx.actor_var, **st_prev}))
     for fname, fspec in spec.state.items():
         if fname in mutated_fields:
             if fspec.type == "bool":
-                init_constraints.append(step_states[0][fname] == z3.BoolVal(bool(fspec.initial)))
+                s.add(st_prev[fname] == z3.BoolVal(bool(fspec.initial)))
             elif fspec.type == "enum":
-                init_constraints.append(step_states[0][fname] == z3.IntVal(ctx.enum_map[str(fspec.initial)]))
+                s.add(st_prev[fname] == z3.IntVal(ctx.enum_map[str(fspec.initial)]))
             else:
-                init_constraints.append(step_states[0][fname] == z3.IntVal(int(fspec.initial)))  # type: ignore[arg-type]
+                s.add(st_prev[fname] == z3.IntVal(int(fspec.initial)))  # type: ignore[arg-type]
 
-    # Transition relation T(S_t, S_{t+1}): either stutter or execute one enabled action
-    trans_constraints: list[z3.BoolRef] = []
-    for t in range(max_depth):
-        st_cur = step_states[t]
-        st_nxt = step_states[t + 1]
-        actor_t = z3.Int(f"actor__t{t}")
-        step_domains.append(z3.Or(*[actor_t == ctx.enum_map[a] for a in spec.actors]))
-
-        stutter = z3.And(*[st_nxt[k] == st_cur[k] for k in spec.state])
-        choices: list[z3.BoolRef] = [stutter]
-        for idx, act in enumerate(spec.actions):
-            env_t: dict[str, z3.ExprRef] = {"actor": actor_t, **st_cur}
-            in_dom_t: list[z3.BoolRef] = []
-            for iname, fspec in act.inputs.items():
-                iv, idom = ctx._make_var(f"in__t{t}_a{idx}_{iname}", fspec)
-                env_t[f"input.{iname}"] = iv
-                in_dom_t.extend(idom)
-            allowed_t = ctx.action_allowed_z3(act, env_t)
-            nxt_env = ctx.next_state_env(act, env_t)
-            eqs = [st_nxt[k] == nxt_env[k] for k in spec.state]
-            choices.append(z3.And(*in_dom_t, allowed_t, *eqs))
-        trans_constraints.append(z3.Or(*choices))
-
-    findings: list[Finding] = []
+    unreached: list[ActionSpec] = list(spec.actions)
     checks = 0
-    for act in spec.actions:
-        checks += 1
-        s = z3.Solver()
-        s.add(*step_domains, *init_constraints, *trans_constraints)
-        # Check if `act` can fire at step `max_depth` (because stutter is allowed, covers depth 0..max_depth!)
-        final_actor = z3.Int(f"actor__final_{act.name}")
-        s.add(z3.Or(*[final_actor == ctx.enum_map[a] for a in spec.actors]))
-        env_f: dict[str, z3.ExprRef] = {"actor": final_actor, **step_states[max_depth]}
-        for iname, fspec in act.inputs.items():
-            iv, idom = ctx._make_var(f"in__final_{act.name}_{iname}", fspec)
-            env_f[f"input.{iname}"] = iv
-            s.add(*idom)
-        s.add(ctx.action_allowed_z3(act, env_f))
-        if s.check() != z3.sat:
-            findings.append(
-                Finding(
-                    severity="WARNING",
-                    category="UNREACHABLE_FROM_INITIAL",
-                    target=act.name,
-                    message=f"Action `{act.name}` is unreachable within {max_depth} transitions from initial state.",
-                )
-            )
 
+    for t in range(max_depth + 1):
+        if t > 0:
+            st_cur = make_step_state(t)
+            actor_t = z3.Int(f"actor__t{t - 1}")
+            s.add(z3.Or(*[actor_t == ctx.enum_map[a] for a in spec.actors]))
+            choices: list[z3.BoolRef] = []
+            for idx, act in enumerate(spec.actions):
+                env_t: dict[str, z3.ExprRef] = {"actor": actor_t, **st_prev}
+                in_dom_t: list[z3.BoolRef] = []
+                for iname, fspec in act.inputs.items():
+                    iv, idom = ctx._make_var(f"in__t{t - 1}_a{idx}_{iname}", fspec)
+                    env_t[f"input.{iname}"] = iv
+                    in_dom_t.extend(idom)
+                allowed_t = ctx.action_allowed_z3(act, env_t)
+                nxt_env = ctx.next_state_env(act, env_t)
+                eqs = [st_cur[k] == nxt_env[k] for k in spec.state]
+                choices.append(z3.And(*in_dom_t, allowed_t, *eqs))
+            s.add(z3.Or(*choices))
+            st_prev = st_cur
+
+        still_unreached: list[ActionSpec] = []
+        for act in unreached:
+            checks += 1
+            s.push()
+            probe_actor = z3.Int(f"probe_actor__t{t}_{act.name}")
+            s.add(z3.Or(*[probe_actor == ctx.enum_map[a] for a in spec.actors]))
+            env_f: dict[str, z3.ExprRef] = {"actor": probe_actor, **st_prev}
+            for iname, fspec in act.inputs.items():
+                iv, idom = ctx._make_var(f"probe_in__t{t}_{act.name}_{iname}", fspec)
+                env_f[f"input.{iname}"] = iv
+                s.add(*idom)
+            s.add(ctx.action_allowed_z3(act, env_f))
+            res = s.check()
+            s.pop()
+            if res != z3.sat:
+                still_unreached.append(act)
+        unreached = still_unreached
+        if not unreached:
+            break
+
+    findings = [
+        Finding(
+            severity="WARNING",
+            category="UNREACHABLE_FROM_INITIAL",
+            target=act.name,
+            message=f"Action `{act.name}` is unreachable within {max_depth} transitions from initial state.",
+        )
+        for act in unreached
+    ]
     return findings, checks
 
 

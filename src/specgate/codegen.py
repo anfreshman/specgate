@@ -117,6 +117,11 @@ def _default_route(action: ActionSpec) -> tuple[str, str]:
     return "POST", f"/api/actions/{_snake(action.name)}"
 
 
+def materialize_api_path(path: str) -> str:
+    """Replace REST path templates like `/payments/{id}/refund` with concrete sample IDs."""
+    return re.sub(r"\{[^}]+\}", "1", path)
+
+
 # ---------------------------------------------------------------------------
 # 1. Correct-by-Construction FastAPI Backend Generator
 # ---------------------------------------------------------------------------
@@ -300,7 +305,7 @@ def generate_frontend_html(spec: SpecIR, view: ViewSpec) -> str:
             if ctrl.disabled_when
             else "false"
         )
-        # Default sample body for inputs (auto-populates valid input fields)
+        # Default sample body for inputs (auto-populates positive/valid input fields)
         default_inputs: dict[str, object] = {}
         for iname, fspec in action.inputs.items():
             if fspec.type == "bool":
@@ -308,7 +313,11 @@ def generate_frontend_html(spec: SpecIR, view: ViewSpec) -> str:
             elif fspec.type == "enum" and fspec.values:
                 default_inputs[iname] = fspec.values[0]
             else:
-                default_inputs[iname] = fspec.min if fspec.min is not None else 1
+                lo = fspec.min if fspec.min is not None else 1
+                hi = fspec.max if fspec.max is not None else max(lo, 1)
+                default_inputs[iname] = min(max(lo, 1), hi)
+
+        fetch_path = materialize_api_path(path)
 
         control_html_parts.append(
             f'    <button data-spec-control="{ctrl.name}" style="display:none">{ctrl.name}</button>'
@@ -335,7 +344,7 @@ def generate_frontend_html(spec: SpecIR, view: ViewSpec) -> str:
       }}
       clearError();
       try {{
-        const resp = await fetch(`${{apiBase}}{path}`, {{
+        const resp = await fetch(`${{apiBase}}{fetch_path}`, {{
           method: {json.dumps(method)},
           headers: {{
             "Content-Type": "application/json",

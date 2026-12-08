@@ -12,7 +12,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from specgate.browser_adapter import SpecMockServer, verify_frontend_with_playwright
-from specgate.codegen import GeneratedBundle, _default_route, generate_fullstack_bundle
+from specgate.codegen import (
+    GeneratedBundle,
+    _default_route,
+    generate_fullstack_bundle,
+    materialize_api_path,
+)
 from specgate.conformance import (
     ConformanceReport,
     FrontendReport,
@@ -53,13 +58,14 @@ def _call_spec_api(
     idempotency_key: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any]]:
     method, path = _default_route(action)
+    concrete_path = materialize_api_path(path)
     headers: dict[str, str] = {"X-Actor": actor}
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     kwargs: dict[str, Any] = {"headers": headers}
     if action.inputs:
         kwargs["json"] = inputs
-    resp = client.request(method, path, **kwargs)
+    resp = client.request(method, concrete_path, **kwargs)
     body = resp.json()
     ok = resp.status_code == 200
     err = None if ok else body.get("error")
